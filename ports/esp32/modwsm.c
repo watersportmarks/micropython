@@ -578,6 +578,12 @@ mp_obj_t wsm_compute_euler(size_t n_args, const mp_obj_t *args) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(wsm_compute_euler_obj, 4, 4, wsm_compute_euler);
 
+/// \method free_pressed()
+mp_obj_t wsm_free_pressed(void) {
+    return mp_obj_new_bool(btn_free_adc_state == BUTTON_PRESSED);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(wsm_free_pressed_obj, wsm_free_pressed);
+
 static const mp_rom_map_elem_t wsm_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_wsm) },
 
@@ -648,6 +654,7 @@ static const mp_rom_map_elem_t wsm_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_get_yaw_start), MP_ROM_PTR(&wsm_get_yaw_start_obj) },
     { MP_ROM_QSTR(MP_QSTR_turn_off), MP_ROM_PTR(&wsm_turn_off_obj) },
     { MP_ROM_QSTR(MP_QSTR_compute_euler), MP_ROM_PTR(&wsm_compute_euler_obj) },
+    { MP_ROM_QSTR(MP_QSTR_free_pressed), MP_ROM_PTR(&wsm_free_pressed_obj) },
 };
 
 static MP_DEFINE_CONST_DICT(wsm_module_globals, wsm_module_globals_table);

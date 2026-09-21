@@ -55,7 +55,7 @@ global_status_warnings = 0
 nmea_rmc_disabled = False
 
 # Buttons init
-freeButton = Pin(33, Pin.IN, Pin.PULL_UP)
+# Free button handled in C side using ADC
 FIXButton = Pin(25, Pin.IN, Pin.PULL_UP)
 
 # Motors init
@@ -223,6 +223,31 @@ else:
 startTgps = time.ticks_ms()
 bufmsb = unhexlify("fd")  # bytes in buffer,
 data = unhexlify("ff")  # data stream
+# PUBX,40 command that turns a sentence off: same commands sent at init, resent if the sentence shows up again
+GPS_DISABLE_CMD = {
+    b'GLL': b'$PUBX,40,GLL,0,0,0,0,0,0*5C\r\n',
+    b'GSA': b'$PUBX,40,GSA,0,0,0,0,0,0*4E\r\n',
+    b'VTG': b'$PUBX,40,VTG,0,0,0,0,0,0*5E\r\n',
+    b'GSV': b'$PUBX,40,GSV,0,0,0,0,0,0*59\r\n',
+    b'RMC': b'$PUBX,40,RMC,0,0,0,0,0,0*47\r\n',
+}
+GPS_RATE_CMD = b'\xB5\x62\x06\x08\x06\x00\xC8\x00\x01\x00\x01\x00\xDE\x6A' # 5Hz, same command sent at init
+GPS_SLOW_REFRESH = 0.8          # a refresh time above this means the 5Hz rate is not honoured
+GPS_SLOW_CONFIRM_MS = 600000    # the refresh must stay degraded this long before resending the rate
+GPS_RECONFIG_PERIOD_MS = 600000 # minimum time between two identical reconfigurations
+GPS_CFG_SETTLE_MS = 2000        # sentences already in the module buffer when configuring are ignored
+GPS_NO_MSG_LOG = 2.0            # log every time the GPS stays silent this many seconds
+GPS_SLOW_ALERT = 5.0            # refresh time (s) above which one alert SMS is sent
+GPS_ALERT_PHONE = "+41786011113"
+gps_last_cfg = startTgps        # time of the configuration sent below
+gps_last_rate_cfg = time.ticks_add(startTgps, -GPS_RECONFIG_PERIOD_MS)
+gps_disable_resend = {}         # sentence -> last time its disable command was resent
+gps_slow_since = -1             # first time the refresh was found degraded (-1: not degraded)
+gps_first_gga = True            # the first GGA after boot carries no usable refresh time
+gps_no_msg_logged = False       # silence already logged, re-armed as soon as a sentence comes back
+gps_alert_sent = False          # one GPS alert SMS per session
+for _s in GPS_DISABLE_CMD:
+    gps_disable_resend[_s] = time.ticks_add(startTgps, -GPS_RECONFIG_PERIOD_MS)
 # m8n ublox disable GLL, GSA, VTG
 # enable RMC (RMC will be disabled once date is parsed) and GSV (Satellites in View)
 # GGA enabled by default
@@ -314,19 +339,74 @@ def decode(coord):
     #print("c:%s , d:%3.1f, m:%2.4f" % (coord,deg, min))
     return (deg +min/60)
 
+def gps_check_unwanted(sentence):
+    # a sentence that should be off showed up again: only the guilty one is disabled,
+    # at once the first time and then at most once per GPS_RECONFIG_PERIOD_MS. Each
+    # sentence has its own timer, so they do not mask each other
+    global warnings
+    if sentence not in gps_disable_resend:
+        return
+    if sentence == b'RMC' and nmea_rmc_disabled == False:
+        return # RMC is enabled on purpose until the date has been parsed
+    now = time.ticks_ms()
+    if time.ticks_diff(now, gps_last_cfg) < GPS_CFG_SETTLE_MS:
+        return # it was already in the module buffer when the configuration was sent
+    if time.ticks_diff(now, gps_disable_resend[sentence]) < GPS_RECONFIG_PERIOD_MS:
+        return
+    gps_disable_resend[sentence] = now
+    try:
+        i2c.writeto(GPS_I2C_ADDRESS, GPS_DISABLE_CMD[sentence], False)
+    except Exception as e:
+        #print("gps cfg err: " + str(e))
+        pass
+    warnings += ";GPS " + sentence.decode() + " resent"
+    #print("GPS: " + sentence.decode() + " received, disable command resent")
+
+def gps_check_rate(refresh):
+    # the rate is resent only after GPS_SLOW_CONFIRM_MS of uninterrupted degradation,
+    # then at most once per GPS_RECONFIG_PERIOD_MS. A single good refresh clears the state
+    global gps_slow_since, gps_last_rate_cfg, warnings
+    now = time.ticks_ms()
+    if refresh > GPS_SLOW_REFRESH:
+        if gps_slow_since < 0:
+            gps_slow_since = now
+        elif time.ticks_diff(now, gps_slow_since) >= GPS_SLOW_CONFIRM_MS and time.ticks_diff(now, gps_last_rate_cfg) >= GPS_RECONFIG_PERIOD_MS:
+            gps_last_rate_cfg = now
+            try:
+                i2c.writeto(GPS_I2C_ADDRESS, GPS_RATE_CMD, False)
+            except Exception as e:
+                #print("gps cfg err: " + str(e))
+                pass
+            warnings += ";GPS 5Hz cfg resent"
+            #print("GPS: refresh above %.1f s for %.0f s, 5Hz configuration resent" % (GPS_SLOW_REFRESH, time.ticks_diff(now, gps_slow_since)/1000))
+    else:
+        gps_slow_since = -1
+
 def read_gps():
     global oldLat, oldLon, startTgps, global_status_warnings, nmea_rmc_disabled, warnings
-    global lat, lon, timeGPS, FixQuality, GPSdeltaDist
-    global GPSheading, GPSprecision, freshGPS, GPS_HZ
+    global lat, lon, timeGPS, FixQuality, NumSat, HorDilPos, GPSdeltaDist
+    global GPSheading, GPSprecision, freshGPS, GPS_HZ, time_refreshGPS
     global date_day, date_month, date_year
+    global gps_first_gga, gps_no_msg_logged, gps_alert_sent
     if gps_init_ok == False:
         return
+    # the refresh timer keeps running while the GPS is silent: log every time the silence
+    # reaches GPS_NO_MSG_LOG (re-armed as soon as a sentence comes back) and send one SMS
+    silence = time.ticks_diff(time.ticks_ms(), startTgps)/1000
+    if gps_first_gga == False and silence > GPS_NO_MSG_LOG:
+        if gps_no_msg_logged == False:
+            gps_no_msg_logged = True
+            warnings += ";GPS no msg"
+            #print("GPS: no message for " + str(silence) + " s")
+        if silence > GPS_SLOW_ALERT and gps_alert_sent == False:
+            gps_alert_sent = True # flag set before sending: a SMS failure cannot turn into a burst
+            #wsm.set_custom_alert("GPS: no message for " + str(int(silence)) + "s", GPS_ALERT_PHONE) # to be implemented on C side...    
     try:
         buflen = int.from_bytes(i2c_read_reg(GPS_I2C_ADDRESS, bufmsb, 2), "big")
         #print("buflen = " + str(buflen))        
         if buflen > 0:
             nmeas = i2c_read_reg(GPS_I2C_ADDRESS, data, buflen).decode().splitlines()
-            if buflen>80:
+            if buflen>100:
                 warnings+=";W,gps~full.." + str(buflen)
 
             for nmea in nmeas:
@@ -341,7 +421,8 @@ def read_gps():
                             date_month = int(date_string[2:4])
                             date_year = int(date_string[4:6])                        
                             nmea_rmc_disabled = True
-                            i2c.writeto(GPS_I2C_ADDRESS, b'$PUBX,40,RMC,0,0,0,0,0,0*47\r\n', False)
+                            i2c.writeto(GPS_I2C_ADDRESS, GPS_DISABLE_CMD[b'RMC'], False)
+                            gps_disable_resend[b'RMC'] = time.ticks_ms() # from now on RMC is checked like the others
                             print("date: " + str((date_day,date_month,date_year)))
                             warnings += ";date:"+str((date_day,date_month,date_year))
                         
@@ -350,6 +431,10 @@ def read_gps():
                     #print(" ", data)
                     sdata = nmea.split(b',')
                     #print ("c %f" % float(sdata[1]))
+                    prevLat = lat # lat and lon are assigned one by one below: on a sentence with empty
+                    prevLon = lon # fields the exception fires between the two, leaving lat with a value
+                                  # coming from nowhere (decode() returns 45.0 instead of raising) and lon
+                                  # still holding the previous fix. The pair is restored in the except
                     try:
                         timeGPS = sdata[1] #sdata[1][0:2] + ":" + sdata[1][2:4] + ":" + sdata[1][4:6]
                         lat = decode(sdata[2]) #latitude
@@ -367,11 +452,8 @@ def read_gps():
                         height= float(sdata[9])
                     except Exception as e:
                         #print("gga err: " + str(sdata) + "," + str(e))
-                        #timeGPS="000002"
-                        lat=45.8
-                        dirLat ='N'
-                        lon=-8.8
-                        dirLon ='E'
+                        lat = prevLat # nothing usable was parsed: go back to the last complete position
+                        lon = prevLon # instead of publishing a mix of a new lat and an old lon
                         FixQuality= 0
                         NumSat= 0
                         HorDilPos= 200
@@ -396,24 +478,34 @@ def read_gps():
                     if GPSprecision>999:
                         GPSprecision=999
                     wsm.set_gps_precision(GPSprecision)
-                    time_refreshGPS = time.ticks_ms() - startTgps
+                    time_refreshGPS = time.ticks_diff(time.ticks_ms(), startTgps) # ticks_diff: handles the wrap of ticks_ms()
                     time_refreshGPS = time_refreshGPS/1000
                     #print("time_refreshGPS = " + str(time_refreshGPS))
+                    startTgps = time.ticks_ms()
+                    gps_no_msg_logged = False # a sentence came back, next silence is logged again
+                    if gps_first_gga: # first sentence after boot: the elapsed time is meaningless
+                        gps_first_gga = False
+                        time_refreshGPS = 0.2
+                    if time_refreshGPS > GPS_SLOW_REFRESH: # 5Hz was not accepted. try again
+                        warnings+=";GPS slow:" + str(time_refreshGPS) + "\n" # printed before the limitation below
+                    if time_refreshGPS > GPS_SLOW_ALERT and gps_alert_sent == False:
+                        gps_alert_sent = True # flag set before sending: a SMS failure cannot turn into a burst
+                        #wsm.set_custom_alert("GPS slow: refresh " + str(int(time_refreshGPS)) + "s", GPS_ALERT_PHONE) # to be implemented on C side...
+                    gps_check_rate(time_refreshGPS) # resend the 5Hz command if the refresh stays slow
                     if time_refreshGPS>2:
                         time_refreshGPS = 2 # in case time is too long to avoid crazy effects
                     if time_refreshGPS<0.01:
                         time_refreshGPS = 0.01 #  to avoid crazy effects   
-                    if time_refreshGPS > 0.8: # 5Hz was not accepted. try again
-                        warnings+=";GPS slow:" + str(time_refreshGPS) + "\n"
                     GPS_HZ=1/time_refreshGPS
                     #print("GPS_HZ = " + str(GPS_HZ))
-                    startTgps = time.ticks_ms()
                     freshGPS=1
                     wsm.set_fresh_gps(True)
                     if FixQuality > 1: # FixQuality: 0=no fix, 1=minimal, 2=assisted, 3=differential
                         global_status_warnings &= ~(0x04)
                     else:
                         global_status_warnings |= (0x04)                    
+                elif len(nmea) > 6 and nmea[0:1] == b'$':
+                    gps_check_unwanted(nmea[3:6]) # talker independent: $GPGLL, $GNGLL, ...
 
     except UnicodeError as e: # if stray \xff chars make it into the buffer, don't crash
         print("UnicodeError: " + str(e))
@@ -433,28 +525,28 @@ def read_compass():
         magx, magy, magz, _ = bmm.measurements
         #print(f"x: {magx}uT, y: {magy}uT, z:{magz}uT")
 
-        if freeButton.value()==0: # FREE BUTTON PUSHED
-            btn_free_pushed = True
-            if(mag_offsets_max[0] < magx):
-                mag_offsets_max[0] = magx
-            if(mag_offsets_max[1] < magy):
-                mag_offsets_max[1] = magy
-            if(mag_offsets_max[2] < magz):
-                mag_offsets_max[2] = magz
-            if(mag_offsets_min[0] > magx):
-                mag_offsets_min[0] = magx
-            if(mag_offsets_min[1] > magy):
-                mag_offsets_min[1] = magy
-            if(mag_offsets_min[2] > magz):
-                mag_offsets_min[2] = magz  
-            mag_offsets[0] = (mag_offsets_max[0] + mag_offsets_min[0])/2
-            mag_offsets[1] = (mag_offsets_max[1] + mag_offsets_min[1])/2
-            mag_offsets[2] = (mag_offsets_max[2] + mag_offsets_min[2])/2
-            #print("mag offsets: " + str(mag_offsets))
-        else:
-            if btn_free_pushed:
-                btn_free_pushed = False
-                warnings+=";mag offsets: " + str(mag_offsets)
+        # if wsm.free_pressed():
+        #     btn_free_pushed = True
+        #     if(mag_offsets_max[0] < magx):
+        #         mag_offsets_max[0] = magx
+        #     if(mag_offsets_max[1] < magy):
+        #         mag_offsets_max[1] = magy
+        #     if(mag_offsets_max[2] < magz):
+        #         mag_offsets_max[2] = magz
+        #     if(mag_offsets_min[0] > magx):
+        #         mag_offsets_min[0] = magx
+        #     if(mag_offsets_min[1] > magy):
+        #         mag_offsets_min[1] = magy
+        #     if(mag_offsets_min[2] > magz):
+        #         mag_offsets_min[2] = magz  
+        #     mag_offsets[0] = (mag_offsets_max[0] + mag_offsets_min[0])/2
+        #     mag_offsets[1] = (mag_offsets_max[1] + mag_offsets_min[1])/2
+        #     mag_offsets[2] = (mag_offsets_max[2] + mag_offsets_min[2])/2
+        #     #print("mag offsets: " + str(mag_offsets))
+        # else:
+        #     if btn_free_pushed:
+        #         btn_free_pushed = False
+        #         warnings+=";mag offsets: " + str(mag_offsets)
 
         compass = math.atan2(magx-mag_offsets[0], magy-mag_offsets[1])
         # Convert to range 0..360
@@ -484,6 +576,8 @@ def start_control_loop():
     base_consumption_amp = 0.1
     btnPushed = False
     btnCounter = 0
+    fix_cnt = 0  # consecutive 1Hz samples with FIX pressed (11 = stuck, inhibited until released)
+    free_cnt = 0 # consecutive 1Hz samples with FREE pressed (11 = stuck, inhibited until released)
     #stroboToggle = 0
     log_count = 0 # counter for log and prints, each 1s
     delta_time = [0] * 25
@@ -611,10 +705,6 @@ def start_control_loop():
 
     #if boaID == 154270941121312: # 6E
 
-    if boaID == 154270941103344: # 112/119
-        IMUupsidedown_back = 0
-        escType = 0
-
     if boaID == 202481601870635: # 114/113
         IMUupsidedown_back = 0
         escType = 0        
@@ -688,6 +778,9 @@ def start_control_loop():
     if boaID == 154270941121228: # 120el
         conf_shunt_low = 0
 
+    if boaID == 141784839105240: # B5, traino
+        forceForward = 1
+
     wsm.set_force_forward(forceForward)
 
     if motorType==2:
@@ -746,24 +839,33 @@ def start_control_loop():
     wdt = WDT(timeout=10000)  # enable it with a timeout of 10s
 
     start = time.ticks_ms()  
+    cycle_start = start  # timestamp of the previous cycle, used to measure the real period (execution + sleep)
 
     wsm.print_log("xGPS; yGPS; heading;(CalMag);  mR, mL, GPSprecision, lat, lon, ,GPStime hhmmss, heading drift, mAh, Volt, Amp, Mag\n")
 
     worst_time = 0
+    LOOP_SLOW_AVG_MS = 65          # average loop period threshold (nominal 40 ms) for the slow-loop log
+    LOOP_SLOW_LOG_PERIOD_MS = 60000 # at most one slow-loop log per minute
+    loop_slow_last_log = 0
+    loop_slow_logged_once = False
+    loop_slow_count = 0            # seconds above threshold since last log
 
     while 1:
         try:
             wdt.feed()
             # main loop at 25 Hz
-            delta = time.ticks_diff(time.ticks_ms(), start) # compute time difference
+            now_cycle = time.ticks_ms()
+            delta = time.ticks_diff(now_cycle, start) # execution time of the loop body (used for sleep compensation)
+            period = time.ticks_diff(now_cycle, cycle_start) # real cycle period: execution + sleep
+            cycle_start = now_cycle
             #if max_time < delta:
             #    max_time = delta
             #if min_time > delta:
             #    min_time = delta
             #print("time="+str(delta))
-            delta_time[log_count] = delta
-            if delta > worst_time:
-                worst_time = delta
+            delta_time[log_count] = period
+            if period > worst_time:
+                worst_time = period
             if delta < 40:
                 time.sleep_ms(40-delta)  # period 40ms: 25Hz
             start = time.ticks_ms()
@@ -1465,9 +1567,31 @@ def start_control_loop():
                 #min_time = 1000000
                 #max_time = 0
                 
-                # Buttons
-                if FIXButton.value()==0: # FIX BUTTON PUSHED
-                    print("fixPushed")
+                # Buttons: a button held for more than 10 consecutive seconds is considered stuck and ignored until released
+                if FIXButton.value()==0:
+                    if fix_cnt == 10:
+                        warnings+="; button FIX stuck, inhibited"
+                        #print("fix inhibited")
+                    if fix_cnt < 11:
+                        fix_cnt += 1
+                else:
+                    if fix_cnt == 11:
+                        warnings+="; button FIX re-enabled"
+                        #print("fix re-enabled")
+                    fix_cnt = 0
+                if wsm.free_pressed():
+                    if free_cnt == 10:
+                        warnings+="; button FREE stuck, inhibited"
+                        #print("free inhibited")
+                    if free_cnt < 11:
+                        free_cnt += 1
+                else:
+                    if free_cnt == 11:
+                        warnings+="; button FREE re-enabled"
+                        #print("free re-enabled")
+                    free_cnt = 0
+                if 0 < fix_cnt <= 10: # FIX BUTTON PUSHED
+                    #print("fixPushed")
                     btnPushed = True
                     btnCounter = 0
                     audio_en.on()
@@ -1492,8 +1616,8 @@ def start_control_loop():
                     wsm.set_delta_lon(0)
                     wsm.set_delta_lat_sim7600(0)
                     wsm.set_delta_lon_sim7600(0)                    
-                if freeButton.value()==0: # FREE BUTTON PUSHED
-                    print("freePushed")
+                if 0 < free_cnt <= 10: # FREE BUTTON PUSHED
+                    #print("freePushed")
                     btnPushed = True
                     btnCounter = 0
                     audio_en.on()
@@ -1587,6 +1711,15 @@ def start_control_loop():
                 #if worst_time > 40:                
                 #avg_time = sum(delta_time) // len(delta_time)
                 #warnings+="; " + str(worst_time) + "/" + str(avg_time)
+                sum_loop_time = sum(delta_time)
+                if sum_loop_time > LOOP_SLOW_AVG_MS * len(delta_time):
+                    loop_slow_count += 1
+                    now_ms = time.ticks_ms()
+                    if not loop_slow_logged_once or time.ticks_diff(now_ms, loop_slow_last_log) >= LOOP_SLOW_LOG_PERIOD_MS:
+                        wsm.print_log("slow loop: avg=%d ms, worst=%d ms, num cycles above=%d\r\n" % (sum_loop_time // len(delta_time), worst_time, loop_slow_count))
+                        loop_slow_last_log = now_ms
+                        loop_slow_logged_once = True
+                        loop_slow_count = 0
                 worst_time = 0
                 wsm.print_log(longMessage+warnings +"\r\n")
                 #delta = time.ticks_diff(time.ticks_ms(), start) # compute time difference
