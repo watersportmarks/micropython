@@ -207,6 +207,34 @@ def init_bno086():
         warnings += ";IMU init error"
         return
 
+IMU_REINIT_PERIOD_MS = 5000 # minimum time between two reinit attempts
+imu_last_init = None        # time of the last reinit attempt (None: never tried)
+
+def imu_reinit():
+    # Reinit of the IMU: every error is caught here on purpose. Letting an I2C exception reach the
+    # main loop used to skip the whole control cycle (motors, buttons, battery, log) and, with the
+    # IMU missing, that happened at every cycle: the mark kept the last motor command, ignored the
+    # buttons and never powered off on low battery. The attempts are also rate limited, otherwise a
+    # missing IMU means one init attempt (with its I2C timeouts) every 40 ms.
+    global bno, warnings, imu_last_init
+    now = time.ticks_ms()
+    if imu_last_init != None and time.ticks_diff(now, imu_last_init) < IMU_REINIT_PERIOD_MS:
+        return False
+    imu_last_init = now
+    warnings += ";reinit bno"
+    try:
+        if imu_dev_used == USE_BNO085:
+            bno = BNO08X_I2C(i2c, address=0x4A, debug=False)
+            bno.calibration() # calibrate accel + mag
+            bno.enable_feature(BNO_REPORT_ROTATION_VECTOR) # default every 50 ms
+        else:
+            init_bno086() # can leave bno at None, it is retried later
+        return bno != None
+    except Exception as e:
+        bno = None
+        print("imu reinit error: " + str(e))
+        return False
+
 if imu_dev_used == USE_BNO085:
     try:
         bno = BNO08X_I2C(i2c, address=0x4A, debug=False)
@@ -218,6 +246,7 @@ if imu_dev_used == USE_BNO085:
         bno = None
 else:
     init_bno086()
+imu_last_init = time.ticks_ms()
 
 # GPS init
 startTgps = time.ticks_ms()
@@ -853,6 +882,10 @@ def start_control_loop():
     while 1:
         try:
             wdt.feed()
+            # warnings is emptied by the 1 Hz block: if that block is skipped (an exception earlier in
+            # the cycle) the string would grow at every cycle until the memory is exhausted
+            if len(warnings) > 400:
+                warnings = warnings[:400] + ";(cut)"
             # main loop at 25 Hz
             now_cycle = time.ticks_ms()
             delta = time.ticks_diff(now_cycle, start) # execution time of the loop body (used for sleep compensation)
@@ -911,7 +944,7 @@ def start_control_loop():
                             if imu_data_not_ready > 5:
                                 #print("IMU data not ready for a long time, reinit bno...")
                                 warnings+=";IMU data not ready, reinit bno"
-                                init_bno086()
+                                imu_reinit()
                                 imu_data_not_ready = 0                                      
 
                         #print("roll = " + str(int(roll_imu)))
@@ -925,26 +958,14 @@ def start_control_loop():
                     if bnoErrorCount == 3:
                         bnoErrorCount = 0
                         #print("reinit bno...")
-                        warnings+=";reinit bno"
-                        if imu_dev_used == USE_BNO085:
-                            bno = BNO08X_I2C(i2c, address=0x4A, debug=False)
-                            bno.calibration() # calibrate accel + mag
-                            bno.enable_feature(BNO_REPORT_ROTATION_VECTOR) # default every 50 ms
-                        else:
-                            init_bno086()
+                        imu_reinit()
             else:
                 #roll_imu = 0 # keep previous
                 #pitch_imu = 0 # keep previous
                 #yaw_imu = 0  # keep previous
                 #confidence_imu = -1 # keep previous
                 #print("reinit bno...")
-                warnings+=";reinit bno"
-                if imu_dev_used == USE_BNO085:
-                    bno = BNO08X_I2C(i2c, address=0x4A, debug=False)
-                    bno.calibration() # calibrate accel + mag
-                    bno.enable_feature(BNO_REPORT_ROTATION_VECTOR) # default every 50 ms
-                else:
-                    init_bno086()    
+                imu_reinit() # never raises: the rest of the cycle must run even without IMU
             #print("imu read time = " + str(time.ticks_diff(time.ticks_ms(), start_imu)))
             #print("delta mem = " + str(before - gc.mem_free()))
             #delta = time.ticks_diff(time.ticks_ms(), start) # compute time difference
@@ -1508,8 +1529,15 @@ def start_control_loop():
                     wsm.set_control_type(controlType)            
                     wsm.print_log("shutdown\n")
                     print("shutdown")
-                    bno.soft_reset()
+                    # Power down first: it must not depend on the IMU. With bno at None (IMU missing or
+                    # failed) bno.soft_reset() raises and the mark used to never power off, draining the
+                    # battery below the safe voltage.
                     wsm.turn_off()
+                    if bno != None:
+                        try:
+                            bno.soft_reset()
+                        except Exception as e:
+                            print("imu soft reset error: " + str(e))
                     #time.sleep(5) # wait to power off (must be < 10 seconds otherwise WDT will raise)
 
                 if adc != None:
