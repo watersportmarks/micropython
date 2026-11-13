@@ -323,6 +323,20 @@ def limitDuty(duty):   # set to range 1000;2000us
     if duty > MAX_WIDTH:
         duty = MAX_WIDTH
     return duty
+def updateMotorPwm(pwm, duty, inverted, deadLow, deadHigh):
+    # Final output stage: duty is the logical pulse width in us (1500 = stop).
+    # If the motor is mounted reversed, the pulse is mirrored around 1500us here,
+    # so all the control logic above keeps working on logical values.
+    # deadLow/deadHigh: ESC deadband limits in us, between them the motor is stopped.
+    if inverted:
+        duty = 3000 - duty
+    # ESC deadband compensation (physical, applied after the mirroring)
+    if duty < deadLow:
+        pwm.duty_ns((duty - 20) * 1000)
+    elif duty > deadHigh:
+        pwm.duty_ns((duty + 15) * 1000)
+    else:
+        pwm.duty_ns(1500_000)
 def limitMotor(m,max):   # set to range -max,max
     global warnings
     if max<0:
@@ -706,6 +720,8 @@ def start_control_loop():
     ampMeasureMin = 32000.0
     ampMeasureNum = 0
     escType = 1 # 0=normal, 1=waterproof ESC
+    motLeftInverted = 0  # 1 = left motor mounted reversed
+    motRightInverted = 0 # 1 = right motor mounted reversed
     pitch_imu = 0
     roll_imu = 0
     yaw_imu = 0
@@ -809,6 +825,9 @@ def start_control_loop():
 
     if boaID == 141784839105240: # B5, traino
         forceForward = 1
+
+    if boaID == 150570106520296: # 71, left motor mounted reversed
+        motLeftInverted = 1
 
     wsm.set_force_forward(forceForward)
 
@@ -1451,12 +1470,7 @@ def start_control_loop():
                 wsm.set_mr_duty(int(mR_duty))
                 #mR_duty1= limitIncDec(mR_duty, last_mR_duty, 5) # 5@25Hz, 125 @1Hz
                 mR_duty1= limitIncDec(mR_duty, last_mR_duty, 10) # 10@25Hz, 250 @1Hz
-                if mR_duty1<1480:
-                    PWMright.duty_ns((mR_duty1-20)*1000)
-                elif mR_duty1>1525:
-                    PWMright.duty_ns((mR_duty1+15)*1000)
-                else: #if mR_duty==1500:
-                    PWMright.duty_ns(1500_000)
+                updateMotorPwm(PWMright, mR_duty1, motRightInverted, 1480, 1525)
                 last_mR_duty=mR_duty1
                 
             if stallProtectionLeft == 1:
@@ -1470,12 +1484,7 @@ def start_control_loop():
                 wsm.set_ml_duty(int(mL_duty))
                 #mL_duty1= limitIncDec(mL_duty, last_mL_duty, 5) # 5@25Hz, 125 @1Hz
                 mL_duty1= limitIncDec(mL_duty, last_mL_duty, 10) # 10@25Hz, 250 @1Hz
-                if mL_duty1<1485:
-                    PWMleft.duty_ns((mL_duty1-20)*1000)
-                elif mL_duty1>1525:
-                    PWMleft.duty_ns((mL_duty1+15)*1000)
-                else:#if mL_duty==1500:		
-                    PWMleft.duty_ns(1500_000)     # 1500us stop
+                updateMotorPwm(PWMleft, mL_duty1, motLeftInverted, 1485, 1525)
                 last_mL_duty=mL_duty1
         
         #### ****** TASKS at 1Hz
