@@ -371,6 +371,21 @@ mp_obj_t wsm_set_force_forward(mp_obj_t value) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(wsm_set_force_forward_obj, wsm_set_force_forward);
 
+/// \method wsm_get_batt_type()
+/// Battery type in use: nominal max voltage of the pack (12, 16, 20, 24, 29).
+mp_obj_t wsm_get_batt_type(void) {
+    return mp_obj_new_int(get_batt_type());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(wsm_get_batt_type_obj, wsm_get_batt_type);
+
+/// \method wsm_set_batt_type_default()
+/// Per-board default battery type, used only if no type was saved via BLE.
+mp_obj_t wsm_set_batt_type_default(mp_obj_t value) {
+    set_batt_type_default((uint8_t)mp_obj_get_int(value));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(wsm_set_batt_type_default_obj, wsm_set_batt_type_default);
+
 /// \method wsm_get_fresh_gps()
 mp_obj_t wsm_get_fresh_gps(void) {
     return mp_obj_new_bool(get_freshGPS());
@@ -627,6 +642,8 @@ static const mp_rom_map_elem_t wsm_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_set_alert), MP_ROM_PTR(&wsm_set_alert_obj) },
     { MP_ROM_QSTR(MP_QSTR_get_mark_id), MP_ROM_PTR(&wsm_get_mark_id_obj) },
     { MP_ROM_QSTR(MP_QSTR_set_force_forward), MP_ROM_PTR(&wsm_set_force_forward_obj) },
+    { MP_ROM_QSTR(MP_QSTR_get_batt_type), MP_ROM_PTR(&wsm_get_batt_type_obj) },
+    { MP_ROM_QSTR(MP_QSTR_set_batt_type_default), MP_ROM_PTR(&wsm_set_batt_type_default_obj) },
     { MP_ROM_QSTR(MP_QSTR_set_fresh_gps), MP_ROM_PTR(&wsm_set_fresh_gps_obj) },
     { MP_ROM_QSTR(MP_QSTR_set_fresh_gps_sim7600), MP_ROM_PTR(&wsm_set_fresh_gps_sim7600_obj) },
     { MP_ROM_QSTR(MP_QSTR_get_fresh_gps), MP_ROM_PTR(&wsm_get_fresh_gps_obj) },

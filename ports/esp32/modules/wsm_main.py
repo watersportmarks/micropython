@@ -69,7 +69,62 @@ PWMleft.duty_ns(1500_000)     # 1500us
 #AUDIO_OUT.write(128)      # set a raw analog value in the range 0-255, 50% now
 audio_en = Pin(27, Pin.OUT, value=1)
 audio_en.off()
-AUDIO_OUT = PWM(Pin(26), freq=5000, duty=512) # 50 hz, 20ms; 1.5 ms
+AUDIO_FREQ_BUTTON = 5000 # tone of the button feedback sound
+AUDIO_OUT = PWM(Pin(26), freq=AUDIO_FREQ_BUTTON, duty=512) # 50% square wave, gated by audio_en
+
+class ToneSeq:
+    # Non blocking tone player on AUDIO_OUT. A sequence is a tuple of (freq_hz, duration_ms) steps,
+    # freq 0 = silence. update() must be called from the main loop (25 Hz: 40 ms resolution).
+    # The PWM duty is kept by the driver when the frequency changes.
+    def __init__(self):
+        self.seq = None
+        self.idx = 0
+        self.step_end = 0
+    def play(self, seq):
+        self.seq = seq
+        self.idx = -1
+    def stop(self):
+        if self.seq != None:
+            self.seq = None
+            audio_en.off()
+            AUDIO_OUT.freq(AUDIO_FREQ_BUTTON) # leave the button sound as it was
+    def update(self):
+        if self.seq == None:
+            return
+        now = time.ticks_ms()
+        if self.idx >= 0 and time.ticks_diff(now, self.step_end) < 0:
+            return
+        self.idx += 1
+        if self.idx >= len(self.seq):
+            self.stop()
+            return
+        f, d = self.seq[self.idx]
+        if f > 0:
+            AUDIO_OUT.freq(f)
+            audio_en.on()
+        else:
+            audio_en.off()
+        self.step_end = time.ticks_add(now, d)
+
+tones = ToneSeq()
+IDLE_BEEP = ((1000, 1000),) # 1 kHz for 1 s
+IDLE_BEEP_START_S = 420     # 7 minutes of inactivity before the first beep
+IDLE_BEEP_PERIOD_S = 30     # then one beep every 30 s
+GPS_FIX_JINGLE = ((1047,120),(0,40),(1319,120),(0,40),(1568,120),(0,40),(2093,320)) # C6 E6 G6 C7
+GPS_FIX_LOST_S = 10         # fix considered lost only after 10 s without it (no repeats on a flickering fix)
+
+# Low battery thresholds [V] for each battery type (nominal max voltage of the Li-ion pack):
+# (warning, standby, shutdown), about 3.625 / 3.05 / 2.75 V per cell.
+# The type is chosen via BLE and saved in flash (NVS) by the C side, default 16V.
+BATT_THRESHOLDS = {
+    12: (10.9, 9.15, 8.25),    # 3S
+    16: (14.5, 12.2, 11.0),    # 4S
+    20: (18.1, 15.25, 13.75),  # 5S
+    24: (21.75, 18.3, 16.5),   # 6S
+    29: (25.4, 21.35, 19.25),  # 7S
+}
+BATT_NO_SHUTDOWN_S = 300 # first 5 minutes after boot: no shutdown (standby only), so that a wrong battery
+                         # type can still be fixed via BLE (otherwise the mark would power off at every boot)
 
 # I2C init
 i2c = I2C(0, scl=Pin(22), sda=Pin(21), freq=400000)
@@ -114,7 +169,7 @@ print("volt",volt)
 # IMU init
 USE_BNO085 = 0
 USE_BNO086 = 1
-imu_dev_used = USE_BNO086
+imu_dev_used = USE_BNO085
 if imu_dev_used == USE_BNO085:
     from bno08x_i2c import *
 else:
@@ -621,6 +676,11 @@ def start_control_loop():
     btnCounter = 0
     fix_cnt = 0  # consecutive 1Hz samples with FIX pressed (11 = stuck, inhibited until released)
     free_cnt = 0 # consecutive 1Hz samples with FREE pressed (11 = stuck, inhibited until released)
+    idle_sec = 0 # seconds with controlType 0 and motors stopped (inactivity beep)
+    bootWindowStart = time.ticks_ms() # start of the no-shutdown window
+    bootWindowOver = False            # latched: ticks_diff wraps after some days, check the window only once
+    shutdownPostponedLogged = False
+    gpsFixLostSec = GPS_FIX_LOST_S # seconds without a good GPS fix (saturated), start as lost
     #stroboToggle = 0
     log_count = 0 # counter for log and prints, each 1s
     delta_time = [0] * 25
@@ -829,6 +889,9 @@ def start_control_loop():
     if boaID == 150570106520296: # 71, left motor mounted reversed
         motLeftInverted = 1
 
+    if boaID == 181350967346404: # p20, 12V battery unless another type was set via BLE
+        wsm.set_batt_type_default(12)
+
     wsm.set_force_forward(forceForward)
 
     if motorType==2:
@@ -935,6 +998,8 @@ def start_control_loop():
                     btnPushed = False
             else:
                 controlType = wsm.get_control_type()
+                if tones.seq != None: # tone sequences wait for the end of the button sound
+                    tones.update()
 
             if wsm.bt_updated():
                 desFW, yawStart, controlType, start_lat, start_lon, goalChanged, xx, yy, delta_lat, delta_lon, freshGPS, x_des, y_des, k_headingDrift = wsm.get_bt_update()
@@ -1510,14 +1575,15 @@ def start_control_loop():
                 wsm.set_volt(volt)
                 #print("volt = " + str(volt))
                 volt2=volt+0.07*amp # 0.04*amp
-                if volt2<14.5 and volt!=0:
+                battWarn, battStandby, battShutdown = BATT_THRESHOLDS.get(wsm.get_batt_type(), BATT_THRESHOLDS[16])
+                if volt2<battWarn and volt!=0:
                     global_status_warnings |= (0x01)
                     # send a SMS
                     AlertToSend |= (0x08)  # bit4
                     wsm.set_alert(AlertToSend)
                 else:
                     global_status_warnings &= ~(0x01)
-                if volt2<12.2 and volt!=0: # was 13.2V  3V3 per cell
+                if volt2<battStandby and volt!=0:
                     print("standby because of low voltage")
                     warnings+=";standby because of low voltage\n"
                     # send a SMS
@@ -1529,7 +1595,15 @@ def start_control_loop():
                     global_status_errors |= (0x04)
                 else:
                     global_status_errors &= ~(0x04)
-                if volt2<11.0 and volt!=0: # was 12.0  3V0 per cell
+                if not bootWindowOver and time.ticks_diff(time.ticks_ms(), bootWindowStart) >= BATT_NO_SHUTDOWN_S*1000:
+                    bootWindowOver = True
+                if volt2<battShutdown and volt!=0 and not bootWindowOver:
+                    # Shutdown postponed: the standby above already stopped the motors
+                    if not shutdownPostponedLogged:
+                        shutdownPostponedLogged = True
+                        wsm.print_log("shutdown postponed (boot window)\n")
+                        warnings+=";shutdown postponed (boot window)\n"
+                elif volt2<battShutdown and volt!=0:
                     # send a SMS
                     AlertToSend |= (0x08)
                     wsm.set_alert(AlertToSend)
@@ -1631,6 +1705,8 @@ def start_control_loop():
                     #print("fixPushed")
                     btnPushed = True
                     btnCounter = 0
+                    idle_sec = 0 # someone is handling the mark
+                    tones.stop() # restore the button tone
                     audio_en.on()
                     #print("button:GPSfix")
                 # FIX button -> fix here
@@ -1657,6 +1733,8 @@ def start_control_loop():
                     #print("freePushed")
                     btnPushed = True
                     btnCounter = 0
+                    idle_sec = 0 # someone is handling the mark
+                    tones.stop() # restore the button tone
                     audio_en.on()
                     if controlType == 0: # Give audio status when "free" is pressed twice or more times.
                         if global_status_errors == 0:
@@ -1675,6 +1753,28 @@ def start_control_loop():
                     wsm.set_control_type(controlType)
                     updateCntrOnDB=1
                     warnings+="; button FREE"
+
+                # Inactivity beep: after 7 min with controlType 0 and motors stopped, 1 kHz for 1 s every 30 s.
+                # It stops as soon as the mark is used again.
+                if controlType == 0 and last_mR_duty == 1500 and last_mL_duty == 1500:
+                    idle_sec += 1
+                    if idle_sec >= IDLE_BEEP_START_S + IDLE_BEEP_PERIOD_S:
+                        idle_sec = IDLE_BEEP_START_S # keep the counter bounded
+                    if idle_sec == IDLE_BEEP_START_S and tones.seq == None:
+                        tones.play(IDLE_BEEP)
+                else:
+                    if tones.seq is IDLE_BEEP:
+                        tones.stop()
+                    idle_sec = 0
+
+                # GPS fix jingle: played when the fix becomes good (FixQuality > 1, same threshold as the LED
+                # and the GPS warning). It plays again only after the fix has been lost for GPS_FIX_LOST_S.
+                if FixQuality > 1:
+                    if gpsFixLostSec >= GPS_FIX_LOST_S:
+                        tones.play(GPS_FIX_JINGLE)
+                    gpsFixLostSec = 0
+                elif gpsFixLostSec < GPS_FIX_LOST_S:
+                    gpsFixLostSec += 1
 
                 # LED strong flash or sequence
                 if fastFlash==0:
